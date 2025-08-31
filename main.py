@@ -1,12 +1,14 @@
 # ==============================
-# FarmWise - Smart Farming App Advanced
+# FarmWise - Smart Farming App
 # ==============================
 
 from __future__ import annotations
 import os
+import shutil
 from datetime import datetime, timedelta
 from dataclasses import dataclass
 from typing import Tuple, List
+import tempfile
 
 import numpy as np
 import pandas as pd
@@ -16,6 +18,17 @@ import plotly.graph_objects as go
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import r2_score, mean_absolute_error
 from sklearn.preprocessing import StandardScaler
+
+# --- RAG Core Libraries ---
+from langchain_groq import ChatGroq
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.runnables import RunnablePassthrough
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_text_splitters.sentence_transformers import SentenceTransformersTokenTextSplitter
+from langchain_chroma import Chroma
+from langchain_core.documents import Document
 
 # ----------------------------
 # Page config
@@ -46,7 +59,8 @@ class EnergyInputs:
 # ----------------------------
 st.sidebar.header("⚙️ Charger vos datasets")
 st.sidebar.markdown("""
-**Instructions pour l'upload :** - **Yield Dataset (CSV)** : doit contenir `Area`, `Country`, `Item`, `Year`, `hg/ha_yield`, `average_rain_fall_mm_per_year`, `pesticides_tonnes`, `avg_temp`. 
+**Instructions pour l'upload :**
+- **Yield Dataset (CSV)** : doit contenir `Area`, `Country`, `Item`, `Year`, `hg/ha_yield`, `average_rain_fall_mm_per_year`, `pesticides_tonnes`, `avg_temp`. 
 - **Sensor Dataset (CSV)** : `date`, `air_temp_c`, `soil_moisture_%`, `evapotranspiration_mm`, `rain_mm`, `energy_kwh`. 
 - **Market Dataset (CSV)** : `date`, `market_price_per_kg`.
 """)
@@ -55,6 +69,7 @@ yield_file = st.sidebar.file_uploader("Upload Yield Dataset", type=["csv"])
 sensor_file = st.sidebar.file_uploader("Upload Sensor Dataset", type=["csv"])
 market_file = st.sidebar.file_uploader("Upload Market Dataset", type=["csv"])
 
+@st.cache_data
 def load_csv(file, required_cols: List[str], default_df=None):
     if file is not None:
         df = pd.read_csv(file)
@@ -76,11 +91,11 @@ sensor_df_default = pd.DataFrame({
     "energy_kwh": np.random.uniform(40,80,30)
 })
 market_df_default = pd.DataFrame({"date": dates, "market_price_per_kg": np.random.uniform(1.5,3.0,30)})
-yield_df_default = pd.read_csv("Yield_df.csv") if "Yield_df.csv" in os.listdir() else pd.DataFrame()
+df_yield = pd.DataFrame() # Initialisation vide pour éviter l'erreur
 
 sensor_df = load_csv(sensor_file, ["date","air_temp_c","soil_moisture_%","evapotranspiration_mm","rain_mm","energy_kwh"], sensor_df_default)
 market_df = load_csv(market_file, ["date","market_price_per_kg"], market_df_default)
-df_yield = load_csv(yield_file, ["Area","Country","Item","Year","hg/ha_yield","average_rain_fall_mm_per_year","pesticides_tonnes","avg_temp"], yield_df_default)
+df_yield = load_csv(yield_file, ["Area","Country","Item","Year","hg/ha_yield","average_rain_fall_mm_per_year","pesticides_tonnes","avg_temp"], df_yield)
 
 # Parse dates
 for df in [sensor_df, market_df]:
@@ -112,8 +127,13 @@ def irrigation_recommendation(inputs: EnergyInputs) -> Tuple[float,float,float]:
 TARGET = "hg/ha_yield"
 FEATURES = ["average_rain_fall_mm_per_year","pesticides_tonnes","avg_temp"]
 
+@st.cache_resource
 def train_yield_model_new(df):
+    if df.empty:
+        return None, None, None
     df_clean = df.dropna(subset=FEATURES+[TARGET])
+    if df_clean.empty:
+        return None, None, None
     X = df_clean[FEATURES].values
     y = df_clean[TARGET].values
     scaler = StandardScaler()
@@ -125,7 +145,10 @@ def train_yield_model_new(df):
     return model, metrics, scaler
 
 def predict_yield_new(model, df, scaler):
-    X = df[FEATURES].fillna(method="ffill").fillna(method="bfill").values
+    if model is None or scaler is None:
+        return [0]
+    # Corrected line to avoid FutureWarning
+    X = df[FEATURES].ffill().bfill().values
     X_scaled = scaler.transform(X)
     return model.predict(X_scaled)
 
@@ -146,13 +169,141 @@ def suggest_sell_window(market_df, horizon_days=14):
 # ----------------------------
 # Header
 # ----------------------------
-st.title("🌾 FarmWise — Smart Farming Assistant (Advanced)")
+st.title("🌾 FarmWise — Smart Farming Assistant")
 st.markdown("""
 **Objectifs Business** :
 1. Réduction coûts énergétiques via irrigation intelligente. 
 2. Prévision rendement & conseil vente selon prix marché.
 """)
 st.divider()
+
+# --- RAG Core Functions ---
+PROMPT_TEMPLATE = """
+You are an expert agriculture assistant who creates detailed, practical, and easy-to-understand farming reports for farmers.
+
+Use only the information provided in the following context. Do not include any information not mentioned in the context:
+
+Context:
+{context}
+
+Generate a detailed farming report based on the context.
+
+The report should be structured as follows:
+
+1. Title: A clear title summarizing the topic.
+2. Overview: A short introduction summarizing the main points from the context.
+3. Key Findings: Bullet points highlighting the most important information.
+4. Recommendations: Step-by-step actionable guidance.
+5. Additional Notes: Any extra information from the context that might help the farmer.
+6. Conclusion: A concise summary of the report’s key takeaways.
+
+Instructions:
+- Use simple, practical language suitable for farmers.
+- Keep each section focused, clear, and concise.
+- Do not include information outside the context.
+- Do not justify your answers or explain why.
+- Avoid phrases like "according to the context" or "mentioned above".
+
+Question:
+{question}
+"""
+
+prompt_template = ChatPromptTemplate.from_template(PROMPT_TEMPLATE)
+output_parser = StrOutputParser()
+
+def format_docs(docs):
+    return "\n\n".join(doc.page_content for doc in docs)
+
+@st.cache_resource
+def get_vector_store():
+    db_dir = "./Farma_db"
+    if os.path.exists(db_dir) and os.listdir(db_dir):
+        # Load existing database
+        embedding_model = HuggingFaceEmbeddings(model_name="sentence-transformers/all-mpnet-base-v2")
+        db = Chroma(
+            collection_name="Farma_database",
+            embedding_function=embedding_model,
+            persist_directory=db_dir
+        )
+        st.success("✅ Existing knowledge base loaded.")
+    else:
+        # Create a new database
+        os.makedirs(db_dir, exist_ok=True)
+        embedding_model = HuggingFaceEmbeddings(model_name="sentence-transformers/all-mpnet-base-v2")
+        db = Chroma(
+            collection_name="Farma_database",
+            embedding_function=embedding_model,
+            persist_directory=db_dir
+        )
+        st.info("ℹ️ New knowledge base created.")
+    return db
+
+def process_documents(uploaded_files, db, progress_bar):
+    if not uploaded_files:
+        return "⚠️ No files provided to process."
+    
+    docs_to_add = []
+    
+    for i, uploaded_file in enumerate(uploaded_files):
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_file:
+            temp_file.write(uploaded_file.getbuffer())
+            temp_file_path = temp_file.name
+        
+        try:
+            st.markdown(f"**Processing:** {uploaded_file.name}...")
+            loader = PyPDFLoader(temp_file_path)
+            data = loader.load()
+
+            text_splitter = SentenceTransformersTokenTextSplitter(
+                model_name="sentence-transformers/all-mpnet-base-v2",
+                chunk_size=100,
+                chunk_overlap=50
+            )
+            chunks = text_splitter.split_documents(data)
+            docs_to_add.extend(chunks)
+
+            progress_bar.progress((i + 1) / len(uploaded_files))
+            
+        except Exception as e:
+            st.error(f"Error processing {uploaded_file.name}: {e}")
+        finally:
+            os.remove(temp_file_path)
+    
+    if docs_to_add:
+        st.markdown(f"**Adding {len(docs_to_add)} chunks to the database...**")
+        db.add_documents(docs_to_add)
+        st.session_state.ingested_files.extend([f.name for f in uploaded_files])
+        return "✅ Documents processed and added to database."
+    else:
+        return "❌ No new documents were processed."
+
+def run_query(query, db):
+    retriever = db.as_retriever(search_type="similarity", search_kwargs={"k": 5})
+
+    llm = ChatGroq(
+        model="llama-3.3-70b-versatile",
+        api_key=st.session_state.api_key,
+        temperature=1
+    )
+
+    rag_chain = (
+        {"context": retriever | format_docs, "question": RunnablePassthrough()}
+        | prompt_template
+        | llm
+        | output_parser
+    )
+
+    result = rag_chain.invoke(query)
+    return result
+
+# --- State Management ---
+if "api_key" not in st.session_state:
+    st.session_state.api_key = ""
+if "ingested_files" not in st.session_state:
+    st.session_state.ingested_files = []
+
+# Get or create the vector store
+st.session_state.db = get_vector_store()
 
 # ----------------------------
 # Tabs
@@ -262,12 +413,13 @@ with tab_yield:
         with c3:
             avg_temp = st.number_input("Température moyenne (°C)", value=df_yield['avg_temp'].mean())
         
-        # Train and predict
         model, _, scaler = train_yield_model_new(df_yield)
-        input_df = pd.DataFrame([[avg_rain, pesticides, avg_temp]], columns=FEATURES)
-        predicted_yield = predict_yield_new(model, input_df, scaler)[0]
-        
-        st.info(f"Rendement prévu: **{predicted_yield:.2f} hg/ha**")
+        if model and scaler:
+            input_df = pd.DataFrame([[avg_rain, pesticides, avg_temp]], columns=FEATURES)
+            predicted_yield = predict_yield_new(model, input_df, scaler)[0]
+            st.info(f"Rendement prévu: **{predicted_yield:.2f} hg/ha**")
+        else:
+            st.warning("Impossible de prévoir le rendement. Vérifiez le dataset Yield.")
 
     st.subheader("Suggestion de fenêtre de vente")
     if market_df.empty:
@@ -283,7 +435,7 @@ with tab_yield:
             st.info("Pas assez de données pour suggérer une fenêtre de vente.")
 
 # ----------------------------
-# Extras Tab (Corrected and Completed)
+# Extras Tab with new RAG feature
 # ----------------------------
 with tab_other:
     st.subheader("Performances du Modèle & Informations")
@@ -292,25 +444,95 @@ with tab_other:
     if df_yield.empty:
         st.warning("Le dataset Yield est manquant.")
     else:
-        # Train model to get metrics
         try:
             _, metrics, _ = train_yield_model_new(df_yield)
-            st.info(f"""
-            Le modèle de régression linéaire a été entraîné pour prédire le rendement. 
-            Ses performances sur les données d'entraînement sont :
-            - **Coefficient de détermination (R²)** : {metrics['r2']:.4f}
-            - **Erreur absolue moyenne (MAE)** : {metrics['mae']:.2f} hg/ha
-            """)
+            if metrics:
+                st.info(f"""
+                Le modèle de régression linéaire a été entraîné pour prédire le rendement. 
+                Ses performances sur les données d'entraînement sont :
+                - **Coefficient de détermination (R²)** : {metrics['r2']:.4f}
+                - **Erreur absolue moyenne (MAE)** : {metrics['mae']:.2f} hg/ha
+                """)
+            else:
+                st.warning("Le modèle n'a pas pu être entraîné avec les données fournies.")
         except Exception as e:
             st.error(f"Erreur lors de l'entraînement du modèle : {e}")
 
-    st.markdown("### À propos de l'application")
-    st.write("""
-    Cette application est conçue pour aider les agriculteurs à prendre des décisions éclairées. 
-    Elle fournit des outils pour :
-    - **Optimiser l'irrigation** : Calculer la quantité d'eau et le coût énergétique requis en fonction des conditions du sol et des prévisions météorologiques.
-    - **Prévoir le rendement** : Utiliser un modèle de machine learning pour estimer le rendement des cultures en fonction de facteurs comme la pluie, les pesticides et la température.
-    - **Analyser le marché** : Identifier la meilleure période pour vendre les récoltes en analysant l'historique des prix du marché.
-    """)
-    st.markdown("---")
-    st.write("Développé avec Streamlit, Plotly, et Scikit-learn.")
+    st.divider()
+    
+    # New RAG Assistant Feature
+    st.title("🪴 FarmQuery - Your Agricultural AI Assistant")
+    st.markdown(
+        """
+        Welcome, farmer! 🧑‍🌾 Upload your agricultural PDFs and get instant, context-aware answers.
+
+        This app uses **Retrieval-Augmented Generation (RAG)** to provide accurate information from your own documents.
+        - **Embedding Model**: HuggingFace `all-mpmpnet-base-v2` 🧠
+        - **Vector Store**: ChromaDB 🗄️
+        - **LLM**: Groq's `llama3-70b-8192` 🚀
+        """
+    )
+    st.divider()
+    
+    with st.expander("⚙️ Settings & File Upload", expanded=True):
+        st.session_state.api_key = st.text_input(
+            "Groq API Key",
+            value=st.session_state.api_key,
+            type="password",
+            help="Find your key here: https://console.groq.com/keys"
+        )
+        
+        uploaded_files = st.file_uploader(
+            "Upload PDF Documents",
+            type="pdf",
+            accept_multiple_files=True
+        )
+        
+        st.markdown(f"**Indexed Files:** {', '.join(st.session_state.ingested_files) or 'None'}")
+        
+        col1, col2 = st.columns([1,1])
+        with col1:
+            if st.button("Index Documents", type="primary", use_container_width=True):
+                if not uploaded_files:
+                    st.warning("Please upload at least one PDF file to index.")
+                else:
+                    progress_bar = st.progress(0)
+                    with st.spinner("Indexing documents..."):
+                        message = process_documents(uploaded_files, st.session_state.db, progress_bar)
+                        st.session_state.ingested_files = [f.name for f in uploaded_files]
+                    progress_bar.empty()
+                    st.success(message)
+        with col2:
+            if st.button("Clear Knowledge Base", use_container_width=True):
+                if os.path.exists("./Farma_db"):
+                    shutil.rmtree("./Farma_db")
+                    st.session_state.ingested_files = []
+                    st.session_state.db = get_vector_store()
+                    st.rerun()
+                    st.info("Knowledge base cleared. Please upload and re-index your documents.")
+                else:
+                    st.warning("No knowledge base to clear.")
+
+    st.divider()
+
+    question_input = st.text_area(
+        "❓ Ask Your Question",
+        placeholder="e.g., What are the best irrigation methods for corn? 🌽",
+        height=100
+    )
+
+    if st.button("Get Answer", type="primary"):
+        if not st.session_state.api_key:
+            st.error("⚠️ Please enter your Groq API key.")
+        elif not question_input:
+            st.error("⚠️ Please enter a question.")
+        else:
+            with st.spinner("🧠 Thinking... please wait ⏳"):
+                try:
+                    answer = run_query(question_input, st.session_state.db)
+                    st.markdown("---")
+                    st.subheader("RAG Answer")
+                    st.write(answer)
+                    st.success("✅ Done! Here is your answer. ✨")
+                except Exception as e:
+                    st.error(f"An error occurred: {e}")
